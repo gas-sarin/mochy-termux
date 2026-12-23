@@ -15,51 +15,6 @@ jobs:
 
       - name: Compilar dentro do Termux
         run: |
-          cat > work/display.patch <<'FIM_PATCH'
-          diff -ruN a/src/gfx/mod.rs b/src/gfx/mod.rs
-          --- a/src/gfx/mod.rs
-          +++ b/src/gfx/mod.rs
-          @@ -122,8 +122,12 @@
-           }
-           
-           // builds one isolated backend instance and defaults dx12 to windows builtin fxc so stray dxcompiler dlls on path never break startup
-          -fn instance_for(backends: wgpu::Backends) -> wgpu::Instance {
-          -    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-          +fn instance_for(backends: wgpu::Backends, display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
-          +    // the real display handle lets the gles backend use the wayland/x11 egl platform instead of surfaceless
-          +    let mut desc = match display {
-          +        Some(d) => wgpu::InstanceDescriptor::new_with_display_handle_from_env(d),
-          +        None => wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
-          +    };
-               desc.backends = backends;
-               desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc.with_env();
-               wgpu::Instance::new(desc)
-          @@ -148,13 +152,13 @@
-               // opens a window surface and gpu together, falling through backends cleanly when a driver or virtual display adapter refuses
-               pub fn open_window<W>(window: W, prefs: &GpuPrefs, log: Arc<dyn Fn(&str) + Send + Sync>) -> Result<(Self, wgpu::Surface<'static>), String>
-               where
-          -        W: Into<wgpu::SurfaceTarget<'static>> + Clone,
-          +        W: Into<wgpu::SurfaceTarget<'static>> + Clone + wgpu::wgt::WgpuHasDisplayHandle + 'static,
-               {
-                   let requested = prefs.backends.or_else(|| wgpu::Backends::from_env().filter(|b| !b.is_empty()));
-                   let attempts = gpu_attempts(cfg!(target_os = "windows"), requested, wgpu::PowerPreference::from_env(), prefs.software);
-                   let mut last_err = String::from("No compatible graphics adapter found.");
-                   for attempt in attempts {
-          -            let instance = instance_for(attempt.backends);
-          +            let instance = instance_for(attempt.backends, Some(Box::new(window.clone())));
-                       let surface = match instance.create_surface(window.clone()) {
-                           Ok(s) => s,
-                           Err(e) => {
-          @@ -206,7 +210,7 @@
-                   let attempts = gpu_attempts(cfg!(target_os = "windows"), requested, wgpu::PowerPreference::from_env(), prefs.software);
-                   let mut last_err = String::from("No compatible graphics adapter found.");
-                   for attempt in attempts {
-          -            let instance = instance_for(attempt.backends);
-          +            let instance = instance_for(attempt.backends, None);
-                       let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                           power_preference: attempt.power,
-                           force_fallback_adapter: attempt.fallback,
-          FIM_PATCH
           cat > work/touch.patch <<'FIM_TOUCH'
           diff -ruN a/src/ui/mod.rs b/src/ui/mod.rs
           --- a/src/ui/mod.rs
@@ -75,6 +30,69 @@ jobs:
                        self.selected_text = None;
                    }
           FIM_TOUCH
+          cat > work/mochy-fix.patch <<'FIM_FIX'
+          diff -ruN -x target a/core/src/youtube/renderers.rs b/core/src/youtube/renderers.rs
+          --- a/core/src/youtube/renderers.rs	2026-12-23 13:10:08.157649474 +0000
+          +++ b/core/src/youtube/renderers.rs	2026-12-23 13:10:08.217799399 +0000
+          @@ -109,6 +109,17 @@
+                               .get("token")
+                               .string()
+                       })
+          +            .or_else(|| {
+          +                // newer answers wrap the token in a list of commands
+          +                self.last()
+          +                    .get("continuationItemRenderer")
+          +                    .get("continuationEndpoint")
+          +                    .get("commandExecutorCommand")
+          +                    .get("commands")
+          +                    .array()
+          +                    .iter()
+          +                    .find_map(|c| c.get("continuationCommand").get("token").string())
+          +            })
+               }
+           
+               pub fn page_type(&self) -> Option<String> {
+          diff -ruN -x target a/native/src/backend.rs b/native/src/backend.rs
+          --- a/native/src/backend.rs	2026-12-23 13:10:08.159952302 +0000
+          +++ b/native/src/backend.rs	2026-12-23 13:10:08.217560037 +0000
+          @@ -2061,7 +2061,14 @@
+                       }
+                       let page = innertube.playlist(playlist_id).await.map_err(sorry)?;
+                       let subtitle = page.playlist.author.clone().or(page.playlist.song_count_text.clone()).unwrap_or_else(|| "Playlist".into());
+          -            Ok(Collection { title: page.playlist.title, subtitle, cover: page.playlist.thumbnail, songs: page.songs, continuation: page.continuation })
+          +            // the first answer stops at 100 songs: follow the rest, and if one fails keep the token for the download
+          +            let mut songs = page.songs.clone();
+          +            let (songs, continuation) = if append_playlist_pages(innertube, &mut songs, page.continuation.clone()).await {
+          +                (songs, None)
+          +            } else {
+          +                (page.songs, page.continuation)
+          +            };
+          +            Ok(Collection { title: page.playlist.title, subtitle, cover: page.playlist.thumbnail, songs, continuation })
+                   }
+               }
+           }
+          diff -ruN -x target a/native/src/shell/mpris_bridge.rs b/native/src/shell/mpris_bridge.rs
+          --- a/native/src/shell/mpris_bridge.rs	2026-12-23 13:10:08.161428183 +0000
+          +++ b/native/src/shell/mpris_bridge.rs	2026-12-23 13:30:18.461632975 +0000
+          @@ -68,7 +68,7 @@
+                           }
+                           MprisCommand::SeekTo(pos) => self.seek(pos),
+                           MprisCommand::SetLoop(mode) => {
+          -                    self.repeat = mode == MprisLoop::Track;
+          +                    self.repeat = u8::from(mode == MprisLoop::Track);
+                               self.push_player_mirror(true);
+                           }
+                           MprisCommand::SetShuffle(on) => {
+          @@ -158,7 +158,7 @@
+                       position_secs,
+                       measured_at: now,
+                       seek_seq: self.mpris.seek_seq,
+          -            loop_mode: if self.repeat { MprisLoop::Track } else { MprisLoop::None },
+          +            loop_mode: if self.repeat == 1 { MprisLoop::Track } else { MprisLoop::None },
+                       shuffle: self.shuffle,
+                       volume: self.player.volume() as f64,
+                       can_next: self.can_go_next(),
+          FIM_FIX
           cat > work/build.sh <<'FIM_DO_BUILD'
           set -eo pipefail
           WORK=/work
@@ -84,9 +102,10 @@ jobs:
           pkg install -y rust clang binutils pkg-config perl tar patch dpkg libwayland libxkbcommon fontconfig alsa-lib
           cd "$WORK/src/native"
 
-          # entrega o display handle da janela ao wgpu (sem isso o EGL cai no surfaceless e rejeita a GPU)
-          patch -p1 < "$WORK/display.patch"
+          # foco de campo de texto por toque
           patch -p1 < "$WORK/touch.patch"
+          # playlists com mais de 100 musicas e o repeat do MPRIS (caminhos a partir da raiz do fonte)
+          patch -p1 -d "$WORK/src" < "$WORK/mochy-fix.patch"
 
           # liga o backend OpenGL ES do wgpu (o Vulkan do Termux nao tem driver de GPU)
           sed -i 's/"vulkan", "dx12"\]/"vulkan", "dx12", "gles"]/' Cargo.toml
